@@ -1,9 +1,10 @@
 # backend/main.py
 import cv2
+import mediapipe as mp # Back to the standard import!
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
-from ultralytics import YOLO # Import YOLO
+from ultralytics import YOLO
 
 app = FastAPI()
 
@@ -15,29 +16,44 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Load the YOLOv8-nano model (It will automatically download a small file the first time)
-# Using 'yolov8n.pt' for maximum speed on CPU
+# 1. Initialize YOLO
 model = YOLO('yolov8n.pt') 
 
+# 2. Initialize MediaPipe
+mp_pose = mp.solutions.pose
+pose = mp_pose.Pose(min_detection_confidence=0.5, min_tracking_confidence=0.5)
+mp_drawing = mp.solutions.drawing_utils
+
 def generate_frames():
-    camera = cv2.VideoCapture(0) # 0 is your built-in webcam
+    camera = cv2.VideoCapture(0)
     
     while True:
         success, frame = camera.read()
         if not success:
             break
         else:
-            # --- AI PROCESSING START ---
-            # Run YOLOv8 inference on the frame
-            # stream=True keeps memory usage low
-            results = model(frame, stream=True) 
+            # --- MEDIAPIPE PROCESSING ---
+            image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            pose_results = pose.process(image_rgb)
             
-            for r in results:
-                # .plot() automatically draws the bounding boxes and labels onto the frame
+            # --- YOLO PROCESSING ---
+            yolo_results = model(frame, stream=True) 
+            
+            annotated_frame = frame
+            for r in yolo_results:
                 annotated_frame = r.plot() 
-            # --- AI PROCESSING END ---
+                
+            # --- DRAW MEDIAPIPE SKELETON ON TOP ---
+            if pose_results.pose_landmarks:
+                mp_drawing.draw_landmarks(
+                    annotated_frame, 
+                    pose_results.pose_landmarks, 
+                    mp_pose.POSE_CONNECTIONS,
+                    mp_drawing.DrawingSpec(color=(245,117,66), thickness=2, circle_radius=2),
+                    mp_drawing.DrawingSpec(color=(245,66,230), thickness=2, circle_radius=2)
+                )
 
-            # Encode the newly ANNOTATED frame instead of the raw frame
+            # Encode and send to React
             ret, buffer = cv2.imencode('.jpg', annotated_frame)
             frame_bytes = buffer.tobytes()
             
