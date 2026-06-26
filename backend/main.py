@@ -1,4 +1,5 @@
 # backend/main.py
+import os
 import math
 import asyncio
 import cv2
@@ -9,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from ultralytics import YOLO
+from pydantic import BaseModel
 
 app = FastAPI()
 
@@ -94,12 +96,20 @@ class VideoStream:
         self.stopped = True
         if self.stream is not None:
             self.stream.release()
+            
+    def change_source(self, new_src):
+        print(f"[{self.name}] Changing video source to {new_src}...")
+        self.stop()
+        time.sleep(0.5) # Give the old thread time to cleanly exit
+        self.src = new_src
+        self.stopped = False
+        self.start() # Start a new thread with the new video
 
 # --- START CAMERAS ---
 # CAM_1_URL = "http://10.36.182.51:8080/video"
 # CAM_2_URL = "http://10.36.182.51:8080/video"
 
-CAM_1_URL = "videos/shoplifting_3.mp4" 
+CAM_1_URL = "videos/shoplifting_4.mp4" 
 CAM_2_URL = "test_mode" # Copies the video to Camera 2 automatically
 
 cam1 = VideoStream(CAM_1_URL, name="CAM 1").start()
@@ -120,17 +130,17 @@ def generate_cam1_yolo():
             current_items = []
             for r in results:
                 frame = r.plot()
-                # --- YOLO MATH: Extract Item Coordinates ---
                 for box in r.boxes:
                     cls = int(box.cls[0])
                     class_name = model.names[cls]
                     
-                    # We only care about objects you can hold (add more if you want!)
-                    if class_name in ['cell phone', 'bottle', 'apple', 'cup', 'book']:
+                    # Track ALL objects except the 'person' themselves
+                    if class_name != 'person':
                         x1, y1, x2, y2 = map(int, box.xyxy[0])
-                        current_items.append({"name": class_name, "box": (x1, y1, x2, y2)})
+                        # Calculate the center point of the object
+                        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2 
+                        current_items.append({"name": class_name, "box": (x1, y1, x2, y2), "center": (cx, cy)})
             
-            # Save to shared memory for MediaPipe to see
             SharedState["items"] = current_items
                 
             ret, buffer = cv2.imencode('.jpg', frame)
@@ -150,7 +160,6 @@ def generate_cam2_mediapipe():
             image_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             pose_results = pose.process(image_rgb)
             
-            # Reset status back to normal if alert timer runs out
             if SharedState["alert_timer"] > 0:
                 SharedState["alert_timer"] -= 1
             else:
@@ -159,43 +168,61 @@ def generate_cam2_mediapipe():
             if pose_results.pose_landmarks:
                 mp_drawing.draw_landmarks(frame, pose_results.pose_landmarks, mp_pose.POSE_CONNECTIONS)
                 
-                # --- MEDIAPIPE MATH: Get Body Coordinates ---
                 landmarks = pose_results.pose_landmarks.landmark
                 
-                # Get Right Wrist and Right Hip coordinates (multiply by frame width/height to get pixels)
+                # --- GET BOTH HANDS AND BOTH HIPS ---
                 r_wrist = landmarks[mp_pose.PoseLandmark.RIGHT_WRIST]
+                l_wrist = landmarks[mp_pose.PoseLandmark.LEFT_WRIST]
                 r_hip = landmarks[mp_pose.PoseLandmark.RIGHT_HIP]
+                l_hip = landmarks[mp_pose.PoseLandmark.LEFT_HIP]
                 
-                wrist_x, wrist_y = int(r_wrist.x * w), int(r_wrist.y * h)
-                hip_x, hip_y = int(r_hip.x * w), int(r_hip.y * h)
+                rw_x, rw_y = int(r_wrist.x * w), int(r_wrist.y * h)
+                lw_x, lw_y = int(l_wrist.x * w), int(l_wrist.y * h)
+                rh_x, rh_y = int(r_hip.x * w), int(r_hip.y * h)
+                lh_x, lh_y = int(l_hip.x * w), int(l_hip.y * h)
 
-                # Step 1: Check if holding an item (Wrist is inside an item's bounding box)
+                hands = [rw_x, lw_x], [rw_y, lw_y] # Right Hand [0], Left Hand [1]
+                hips = [(rh_x, rh_y), (lh_x, lh_y)]
+
                 is_holding = False
-                for item in SharedState["items"]:
-                    x1, y1, x2, y2 = item["box"]
-                    if x1 < wrist_x < x2 and y1 < wrist_y < y2:
-                        is_holding = True
-                        if SharedState["status"] != "ALERT":
-                            SharedState["status"] = f"HOLDING: {item['name'].upper()}"
-                        break
+                active_hand_idx = None # Track which hand grabbed the item
 
-                # Step 2: Check for Concealment (Wrist is near the hip AND holding an item)
-                # Calculate distance between wrist and hip using Pythagorean theorem
-                distance_to_pocket = math.hypot(wrist_x - hip_x, wrist_y - hip_y)
-                
-                # If wrist is within 150 pixels of the hip while holding something
-                if is_holding and distance_to_pocket < 150:
-                    SharedState["status"] = "ALERT: POSSIBLE THEFT!"
-                    SharedState["alert_timer"] = 50 # Keep alert on screen for 50 frames
+                # Step 1: Check if EITHER hand is near ANY object's center
+                for idx in range(2): # 0 is Right, 1 is Left
+                    hx, hy = hands[0][idx], hands[1][idx]
+                    
+                    for item in SharedState["items"]:
+                        cx, cy = item["center"]
+                        dist_to_item = math.hypot(hx - cx, hy - cy)
+                        
+                        # If a wrist is within 100 pixels of the center of an object
+                        if dist_to_item < 100: 
+                            is_holding = True
+                            active_hand_idx = idx
+                            if SharedState["status"] != "ALERT":
+                                SharedState["status"] = f"HOLDING: {item['name'].upper()}"
+                            break
+                    if is_holding: break
 
-                # --- DRAW THE UI ON THE VIDEO ---
-                # Draw Pocket Zone (A circle around the hip)
-                cv2.circle(frame, (hip_x, hip_y), 150, (255, 255, 0), 2)
+                # Step 2: Check Concealment (If the holding hand moves to EITHER pocket)
+                if is_holding and active_hand_idx is not None:
+                    hx, hy = hands[0][active_hand_idx], hands[1][active_hand_idx]
+                    
+                    for hip_x, hip_y in hips:
+                        dist_to_pocket = math.hypot(hx - hip_x, hy - hip_y)
+                        if dist_to_pocket < 150:
+                            SharedState["status"] = "ALERT: POSSIBLE THEFT!"
+                            SharedState["alert_timer"] = 50 
+                            break
+
+                # --- DRAW UI ---
+                # Draw Pocket Zones (Left and Right Hips)
+                cv2.circle(frame, (rh_x, rh_y), 150, (255, 255, 0), 2)
+                cv2.circle(frame, (lh_x, lh_y), 150, (255, 255, 0), 2)
                 
-                # Draw the Status Text
-                color = (0, 255, 0) # Green for Normal
-                if "HOLDING" in SharedState["status"]: color = (0, 165, 255) # Orange
-                if "ALERT" in SharedState["status"]: color = (0, 0, 255) # Red
+                color = (0, 255, 0)
+                if "HOLDING" in SharedState["status"]: color = (0, 165, 255)
+                if "ALERT" in SharedState["status"]: color = (0, 0, 255)
                 
                 cv2.putText(frame, SharedState["status"], (20, 50), 
                             cv2.FONT_HERSHEY_SIMPLEX, 1, color, 3)
@@ -204,7 +231,40 @@ def generate_cam2_mediapipe():
             yield (b'--frame\r\n' b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
     except Exception as e:
         pass
+
+# --- NEW VIDEO MANAGEMENT ENDPOINTS ---
+
+class VideoRequest(BaseModel):
+    video_name: str
+
+@app.get("/api/videos")
+def get_available_videos():
+    """Scans the 'videos' folder and returns a list of mp4 files"""
+    try:
+        if not os.path.exists("videos"):
+            return {"videos": []}
+        files = [f for f in os.listdir("videos") if f.endswith(".mp4") or f.endswith(".avi")]
+        return {"videos": files}
+    except Exception as e:
+        return {"videos": []}
+
+@app.post("/api/set_video")
+def set_video_source(req: VideoRequest):
+    """Changes the active video source dynamically"""
+    video_path = f"videos/{req.video_name}"
     
+    # 1. Reset the AI State so old bounding boxes disappear
+    SharedState["items"] = []
+    SharedState["status"] = "NORMAL"
+    SharedState["alert_timer"] = 0
+    
+    # 2. Tell Camera 1 to switch videos (Camera 2 is in test_mode, so it will automatically follow Camera 1)
+    cam1.change_source(video_path)
+    
+    return {"status": "success", "playing": req.video_name}
+
+# ... (Keep your @app.get("/") and video_feed endpoints here)
+
 @app.get("/")
 def read_root():
     return {"message": "Backend is running!"}
@@ -216,3 +276,4 @@ def video_feed_cam1():
 @app.get("/video_feed/cam2")
 def video_feed_cam2():
     return StreamingResponse(generate_cam2_mediapipe(), media_type="multipart/x-mixed-replace; boundary=frame")
+
