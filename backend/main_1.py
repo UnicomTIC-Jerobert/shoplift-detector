@@ -3,6 +3,8 @@ import asyncio
 import cv2
 import time
 import threading
+import urllib.request # Added for zero-lag streaming
+import numpy as np    # Added for zero-lag streaming
 import mediapipe as mp
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
@@ -34,6 +36,8 @@ class VideoStream:
         self.frame = None
         self.stopped = False
         self.lock = threading.Lock()
+        # Check if the source is an IP Webcam JPEG URL
+        self.is_http_jpeg = isinstance(self.src, str) and self.src.startswith("http") and self.src.endswith(".jpg")
 
     def start(self):
         if self.src != "test_mode":
@@ -43,22 +47,37 @@ class VideoStream:
 
     def update(self):
         print(f"[{self.name}] Connecting to camera hardware...")
-        # CAP_DSHOW is safely put back to make it boot fast on Windows
-        if isinstance(self.src, int):
-            self.stream = cv2.VideoCapture(self.src, cv2.CAP_DSHOW)
-            self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)  
-        else:
-            self.stream = cv2.VideoCapture(self.src)
-            self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        
+        # Only use cv2.VideoCapture if it's NOT the zero-lag jpeg url
+        if not self.is_http_jpeg:
+            if isinstance(self.src, int):
+                self.stream = cv2.VideoCapture(self.src, cv2.CAP_DSHOW)
+                self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)  
+            else:
+                self.stream = cv2.VideoCapture(self.src)
+                self.stream.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        if not self.stream.isOpened():
-            print(f"❌ [{self.name}] ERROR: Windows blocked access to the camera!")
-            return
+            if not self.stream.isOpened():
+                print(f"❌ [{self.name}] ERROR: Camera blocked or unavailable!")
+                return
 
         print(f"✅ [{self.name}] Camera connected successfully!")
         
         while not self.stopped:
-            grabbed, frame = self.stream.read()
+            if self.is_http_jpeg:
+                try:
+                    # METHOD 2: Fetch single image with timeout so thread doesn't hang on bad wifi
+                    req = urllib.request.urlopen(self.src, timeout=1.5)
+                    arr = np.array(bytearray(req.read()), dtype=np.uint8)
+                    frame = cv2.imdecode(arr, -1)
+                    grabbed = frame is not None
+                except Exception as e:
+                    grabbed = False
+                    frame = None
+            else:
+                # Standard OpenCV Read
+                grabbed, frame = self.stream.read()
+
             if grabbed:
                 with self.lock:
                     self.frame = frame
@@ -77,8 +96,9 @@ class VideoStream:
             self.stream.release()
 
 # --- START CAMERAS ---
-CAM_1_URL = "http://10.36.182.51:8080/video"
-CAM_2_URL = "http://10.36.182.51:8080/video"
+# Changed URLs to target the shot.jpg endpoint
+CAM_1_URL = "http://192.168.8.183:8080/shot.jpg"
+CAM_2_URL = "http://192.168.8.183:8080/shot.jpg"
 
 cam1 = VideoStream(CAM_1_URL, name="CAM 1").start()
 cam2 = VideoStream(CAM_2_URL, name="CAM 2").start()
